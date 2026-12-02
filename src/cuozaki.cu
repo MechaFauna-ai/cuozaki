@@ -290,6 +290,7 @@ __device__ __forceinline__ void mma_m16n8k32_s8(
 #else
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+  __trap();
 #endif
 }
 
@@ -329,8 +330,8 @@ __global__ void __launch_bounds__(256) ptx_int8_gemm_kernel(
   const int ld_row = tid >> 2;
   const int ld_k_off = (tid & 3) * 16;
 
-  __shared__ int8_t smem_a[kTileM][kSmemStride];
-  __shared__ int8_t smem_b[kTileN][kSmemStride];
+  __shared__ __align__(16) int8_t smem_a[kTileM][kSmemStride];
+  __shared__ __align__(16) int8_t smem_b[kTileN][kSmemStride];
 
   const int8_t* A_plane = A_res + static_cast<size_t>(k_mod) * M_pad * K_slab_pad;
   const int8_t* B_plane = (SYMMETRIC ? A_res : B_res) + static_cast<size_t>(k_mod) * N_pad * K_slab_pad;
@@ -788,9 +789,14 @@ bool is_supported(const int device_id) {
     if (v != 0) return v == 2;
   }
   int major = 0;
-  const bool ok =
+  bool ok =
       (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id) == cudaSuccess) &&
       (major >= 8);
+  if (ok) {
+    cudaFuncAttributes attr{};
+    ok = (cudaFuncGetAttributes(&attr, ptx_int8_gemm_kernel<false>) == cudaSuccess) &&
+         (attr.ptxVersion >= 80);
+  }
   if (device_id >= 0 && device_id < kMaxDev) cache[device_id].store(ok ? 2 : 1, std::memory_order_relaxed);
   return ok;
 }
@@ -853,7 +859,7 @@ Status run_gemm_and_crt(
   const int desired_k_chunks = std::max(1, (target_ctas + num_tiles * s - 1) / (num_tiles * s));
   int max_k_chunk_len = (K_slab_pad + desired_k_chunks - 1) / desired_k_chunks;
   max_k_chunk_len = std::max(((max_k_chunk_len + 63) / 64) * 64, 256);
-  const int max_num_k_chunks = (K_slab_pad + max_k_chunk_len - 1) / max_k_chunk_len;
+  const int max_num_k_chunks = std::max((K_slab_pad + max_k_chunk_len - 1) / max_k_chunk_len, desired_k_chunks);
 
   if (w->a_res.ensure(static_cast<size_t>(s) * M_pad * K_slab_pad) != cudaSuccess) return Status::kCudaError;
   if (!symmetric && w->b_res.ensure(static_cast<size_t>(s) * N_pad * K_slab_pad) != cudaSuccess)
